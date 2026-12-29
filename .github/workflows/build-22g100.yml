@@ -1,0 +1,58 @@
+name: sponge-caihong-22g100
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "stage to run"
+        type: choice
+        options: [probe, components, full]
+        default: probe
+
+jobs:
+  build:
+    # macOS 26 Intel runner (matches the previously working caihong CI label).
+    # Fall back by editing runs-on if unavailable.
+    runs-on: macos-15
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Toolchain info
+        run: |
+          set -eux
+          sw_vers || true
+          uname -a
+          xcodebuild -version || true
+          xcrun --sdk iphoneos --show-sdk-path || true
+          df -h / || true
+
+      - name: Install host tools
+        run: |
+          set -eux
+          brew install llvm mtools || brew install llvm mtools
+          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          if command -v rustup >/dev/null 2>&1; then
+            rustup toolchain install nightly --profile minimal --component rust-src || true
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
+            rustup component add rust-src --toolchain nightly || true
+            rustup default nightly || true
+          fi
+          which llvm-objcopy llc cargo rustup mcopy dtc clang xcrun codesign || true
+
+      - name: env check
+        run: bash env-check.sh
+
+      - name: device prep check
+        run: python3 scripts/check-device-prep.py || true
+
+      - name: Build standalone components (awdl, metal, hal)
+        if: ${{ inputs.stage != 'probe' }}
+        run: |
+          set -eux
+          python3 scripts/build-opd2404-22G100.py --stage awdl
+          python3 scripts/build-opd2404-22G100.py --stage metal
+          python3 scripts/build-opd2404-22G100.py --stage hal
