@@ -1,0 +1,664 @@
+diff --git a/.github/workflows/build-22g100.yml b/.github/workflows/build-22g100.yml
+new file mode 100644
+index 0000000..29ed2a6
+--- /dev/null
++++ b/.github/workflows/build-22g100.yml
+@@ -0,0 +1,328 @@
++name: sponge-caihong-22g100
++
++on:
++  workflow_dispatch:
++    inputs:
++      stage:
++        description: "stage to run"
++        type: choice
++        options: [probe, full]
++        default: full
++
++env:
++  HOMEBREW_NO_AUTO_UPDATE: "1"
++  HOMEBREW_NO_INSTALL_CLEANUP: "1"
++  HOMEBREW_NO_ENV_HINTS: "1"
++  HOMEBREW_NO_INSTALL_UPGRADE: "1"
++  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
++  IPSW_URL: "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20862/BF8D92CD-F191-40D3-B49E-7D875A47CE30/iPad_Pro_M4_18.6.2_22G100_Restore.ipsw"
++  DEVICE_DIR: "board/device"
++  OS_PROFILE: "ipados-18.6.2-22G100"
++  UNIXNU_UNIQUE_CHIP_ID: "00000001"
++  # clean runners have no pre-populated cargo cache; build-std needs crates.io
++  CARGO_NET_OFFLINE: "false"
++
++jobs:
++  build:
++    runs-on: macos-26-intel
++    timeout-minutes: 355
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 1
++
++      - name: Toolchain info
++        run: |
++          set -eux
++          sw_vers || true
++          uname -a
++          xcodebuild -version || true
++          xcrun --sdk iphoneos --show-sdk-path || true
++          df -h / || true
++
++      - name: Install host tools
++        timeout-minutes: 25
++        run: |
++          if [ "$(uname -m)" = arm64 ]; then
++            brew_all() { brew install cmake ninja unifdef dtc mtools llvm lld; }
++          else
++            for t in cmake ninja clang xcodebuild; do
++              command -v "$t" >/dev/null || { echo "missing on the runner image: $t" >&2; exit 1; }
++            done
++            brew_all() { brew install unifdef dtc; }
++          fi
++          brew_all || { echo "brew install failed; retrying once" >&2; brew_all; }
++          if [ "$(uname -m)" != arm64 ] && ! command -v mformat >/dev/null; then
++            src=mtools-4.0.50
++            sha256=7f078accae7551c6b3a316ccd8296357329f7bbbc09583dcd1a2bbaeb081a7a4
++            tarball="/tmp/$src.tar.gz"
++            fetched=""
++            for url in \
++              "https://mirrors.edge.kernel.org/gnu/mtools/$src.tar.gz" \
++              "https://mirrors.kernel.org/gnu/mtools/$src.tar.gz" \
++              "https://mirror.math.princeton.edu/pub/gnu/mtools/$src.tar.gz" \
++              "https://ftpmirror.gnu.org/mtools/$src.tar.gz" \
++              "https://ftp.gnu.org/gnu/mtools/$src.tar.gz"; do
++              echo "fetching $src from $url"
++              rm -f "$tarball"
++              if curl -fL --connect-timeout 20 --max-time 180 -o "$tarball" "$url" \
++                 && echo "$sha256  $tarball" | shasum -a 256 -c -; then
++                fetched=1
++                break
++              fi
++            done
++            if [ -z "$fetched" ]; then
++              echo "could not download $src from any mirror" >&2
++              exit 1
++            fi
++            tar -xzf "$tarball" -C /tmp
++            (cd "/tmp/$src" && ./configure --disable-floppyd --prefix="$HOME/.local" \
++              && make -j"$(sysctl -n hw.ncpu)" && make install)
++            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
++            export PATH="$HOME/.local/bin:$PATH"
++          fi
++          if command -v rustup >/dev/null 2>&1; then
++            rustup toolchain install nightly --profile minimal --component rust-src || true
++            rustup toolchain install 1.98.0 --profile minimal --component rust-src || true
++            # 1.89.0 ships LLVM 20 bitcode, matching the runner's Homebrew llvm@20
++            # used by the x86_64 arm64e PAC/auth tool and llc.
++            rustup toolchain install 1.89.0 --profile minimal --component rust-src || true
++            rustup component add rust-src --toolchain nightly || true
++            rustup default nightly || true
++            rustup toolchain list || true
++          fi
++          for t in cmake ninja unifdef dtc mformat mcopy fdtget fdtput; do
++            command -v "$t" >/dev/null || { echo "missing host tool: $t" >&2; exit 1; }
++          done
++          echo "host: $(uname -m), xcode: $(xcodebuild -version | head -1)"
++
++      - name: Put the LLVM tools on PATH
++        run: |
++          if [ "$(uname -m)" = arm64 ]; then
++            llvm="$(brew --prefix llvm)/bin"
++            lld="$(brew --prefix lld)/bin"
++          else
++            llvm="$(brew --prefix llvm@20)/bin"
++            lld_src=""
++            for ndk in "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" \
++                       "$HOME"/Library/Android/sdk/ndk/*; do
++              candidate="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/ld.lld"
++              if [ -n "$ndk" ] && [ -x "$candidate" ]; then
++                lld_src="$candidate"
++                break
++              fi
++            done
++            if [ -z "$lld_src" ]; then
++              echo "missing build tool: ld.lld (no Android NDK host x86_64 prebuilt found)" >&2
++              exit 1
++            fi
++            mkdir -p "$RUNNER_TEMP/lld-bin"
++            ln -sf "$lld_src" "$RUNNER_TEMP/lld-bin/ld.lld"
++            lld="$RUNNER_TEMP/lld-bin"
++          fi
++          echo "$llvm" >> "$GITHUB_PATH"
++          echo "$lld" >> "$GITHUB_PATH"
++          echo "LLVM_BIN=$llvm" >> "$GITHUB_ENV"
++          for t in clang llvm-nm llvm-objcopy llvm-size llvm-objdump ld.lld; do
++            if [ -x "$llvm/$t" ]; then continue; fi
++            if [ -x "$lld/$t" ]; then continue; fi
++            echo "missing build tool: $t" >&2
++            exit 1
++          done
++          echo "llvm: $llvm"
++          echo "lld: $lld"
++
++      - name: Install ipsw CLI (AEA key fetch for userdata stage)
++        run: |
++          set -eux
++          mkdir -p "$HOME/.local/bin" /tmp/ipsw-cli
++          url="https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz"
++          curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 -o /tmp/ipsw.tar.gz "$url"
++          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-cli
++          bin="$(find /tmp/ipsw-cli -type f -name ipsw | head -1)"
++          test -n "$bin"
++          install -m 755 "$bin" "$HOME/.local/bin/ipsw"
++          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
++          export PATH="$HOME/.local/bin:$PATH"
++          ipsw version || true
++
++      - name: Expose Homebrew LLVM/LLD as default brew prefixes (x86_64)
++        run: |
++          set -eux
++          if [ "$(uname -m)" = arm64 ]; then
++            exit 0
++          fi
++          if [ ! -x /usr/local/opt/llvm/bin/llvm-objcopy ]; then
++            ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null \
++              || sudo ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm
++          fi
++          /usr/local/opt/llvm/bin/llvm-objcopy --version | head -1
++          mkdir -p "$RUNNER_TEMP/lld-prefix/bin"
++          ln -sf "$RUNNER_TEMP/lld-bin/ld.lld" "$RUNNER_TEMP/lld-prefix/bin/ld.lld"
++          ln -sf "$RUNNER_TEMP/lld-bin/ld.lld" "$RUNNER_TEMP/lld-prefix/bin/ld64.lld"
++          ln -sfn "$RUNNER_TEMP/lld-prefix" /usr/local/opt/lld 2>/dev/null \
++            || sudo ln -sfn "$RUNNER_TEMP/lld-prefix" /usr/local/opt/lld
++          ls -l /usr/local/opt/llvm /usr/local/opt/lld/bin/
++
++      - name: env check
++        run: bash env-check.sh || true
++
++      - name: device prep check
++        run: python3 scripts/check-device-prep.py --ipsw "$IPSW_URL" || true
++
++      - name: Download Apple IPSW
++        if: ${{ inputs.stage != 'probe' }}
++        timeout-minutes: 30
++        run: |
++          set -eux
++          mkdir -p ipsw
++          ipsw=ipsw/iPad_Pro_M4_18.6.2_22G100_Restore.ipsw
++          expected=9750410930
++          for attempt in $(seq 1 20); do
++            size=0
++            [ -f "$ipsw" ] && size=$(stat -f%z "$ipsw")
++            if [ "$size" = "$expected" ]; then
++              echo "IPSW complete: $size bytes"
++              break
++            fi
++            echo "download attempt $attempt (have $size / $expected)"
++            curl -fL -C - --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
++              --speed-time 60 --speed-limit 10000 -o "$ipsw" "$IPSW_URL" || true
++          done
++          size=$(stat -f%z "$ipsw")
++          test "$size" = "$expected" || { echo "IPSW incomplete: $size != $expected" >&2; exit 1; }
++          ls -l ipsw/
++
++      - name: Extract 22G100 IPSW artifacts (kernelcache, DTB, trustcaches)
++        if: ${{ inputs.stage != 'probe' }}
++        timeout-minutes: 30
++        run: |
++          set -eux
++          python3 scripts/build-opd2404-22G100.py --stage ipsw --skip-os-dmg
++          ls -l build/ipsw/22G100/
++
++      - name: Fetch pinned Ath12kWifi sources
++        if: ${{ inputs.stage != 'probe' }}
++        timeout-minutes: 30
++        run: |
++          set -eux
++          bash drivers/ath12k-wifi-awdl/Ath12kWifi/tools/fetch-sources.sh
++          bash drivers/ath12k-wifi-awdl/Ath12kWifi/tools/fetch-sources.sh --check
++
++      - name: Build arm64e PAC tool for x86_64 host
++        if: ${{ inputs.stage != 'probe' }}
++        run: |
++          set -eux
++          if [ "$(uname -m)" = arm64 ]; then
++            echo "native arm64 host: using bundled pac"
++            exit 0
++          fi
++          LLVM_PREFIX="$(brew --prefix llvm@20)"
++          LIBDIR="$("$LLVM_PREFIX/bin/llvm-config" --libdir)"
++          CXX="$LLVM_PREFIX/bin/clang++"
++          CXXFLAGS="$("$LLVM_PREFIX/bin/llvm-config" --cxxflags)"
++          LDFLAGS="$("$LLVM_PREFIX/bin/llvm-config" --ldflags)"
++          libs=""
++          for name in LLVM LLVM-20 LLVM-21 LLVM-19; do
++            if ls "$LIBDIR"/lib"$name".dylib >/dev/null 2>&1; then
++              libs="-l$name"
++              break
++            fi
++          done
++          if [ -z "$libs" ]; then
++            libs="$("$LLVM_PREFIX/bin/llvm-config" --libs core irreader bitwriter support) $("$LLVM_PREFIX/bin/llvm-config" --system-libs)"
++          fi
++          "$CXX" -std=c++17 -O2 $CXXFLAGS \
++            metal/NativeMetal-fuxi/tools/rust_arm64e_pac.cpp \
++            -o metal/v497-ir3-pac/pac $LDFLAGS -L"$LIBDIR" $libs -Wl,-rpath,"$LIBDIR"
++          ls -l metal/v497-ir3-pac/pac
++          file metal/v497-ir3-pac/pac || true
++
++      - name: Build standalone components (awdl, metal, hal)
++        if: ${{ inputs.stage != 'probe' }}
++        timeout-minutes: 90
++        run: |
++          set -eux
++          python3 scripts/build-opd2404-22G100.py --stage awdl
++          python3 scripts/build-opd2404-22G100.py --stage metal --rust-toolchain 1.89.0
++          python3 scripts/build-opd2404-22G100.py --stage hal
++
++      - name: Build userdata root image
++        if: ${{ inputs.stage == 'full' }}
++        timeout-minutes: 60
++        run: |
++          set -eux
++          python3 scripts/build-opd2404-22G100.py --stage userdata
++          ls -l build/unixnu-out/caihong/$OS_PROFILE/opd2404_ipados18/userdata/
++
++      - name: Fetch pinned sources and redirect ShengUfs to the unixnu partition
++        if: ${{ inputs.stage == 'full' }}
++        timeout-minutes: 45
++        run: |
++          set -eux
++          cd upstream/UniXNU
++          python3 -B unixnu fetch \
++            -D "$GITHUB_WORKSPACE/$DEVICE_DIR" \
++            --os "$OS_PROFILE" \
++            --out "$GITHUB_WORKSPACE/build/unixnu-out"
++          cd "$GITHUB_WORKSPACE"
++          f=$(ls build/unixnu-out/feeds/ShengUfs-*/RootLayout.h | head -1)
++          test -n "$f"
++          sed -i.bak 's/wanted\[\] = "userdata"/wanted[] = "unixnu"/' "$f"
++          grep -q 'wanted\[\] = "unixnu"' "$f"
++          grep -n 'static const char wanted' "$f"
++
++      - name: Build XNU kernel and runtime Data seed (xnu-base)
++        if: ${{ inputs.stage == 'full' }}
++        timeout-minutes: 180
++        env:
++          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -eux
++          python3 scripts/build-opd2404-22G100.py --stage xnu-base
++          ls -l build/unixnu-out/caihong/$OS_PROFILE/opd2404_ipados18/kernel/
++
++      - name: Assemble baseline release and pack boot.img
++        if: ${{ inputs.stage == 'full' }}
++        timeout-minutes: 45
++        env:
++          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          set -eux
++          python3 scripts/build-opd2404-22G100.py --stage baseline
++          ls -l build/release-22G100/
++          python3 - <<'PY'
++          import struct, hashlib, pathlib
++          p = pathlib.Path('build/release-22G100/boot.img')
++          d = p.read_bytes()
++          print('boot.img', len(d), 'sha256', hashlib.sha256(d).hexdigest())
++          print('magic', d[:8], 'header_version', struct.unpack_from('<I', d, 40)[0],
++                'kernel_size', struct.unpack_from('<I', d, 8)[0],
++                'ramdisk_size', struct.unpack_from('<I', d, 12)[0],
++                'header_size', struct.unpack_from('<I', d, 20)[0],
++                'sig_size', struct.unpack_from('<I', d, 1580)[0])
++          PY
++
++      - name: Upload boot image and baseline release
++        if: ${{ inputs.stage == 'full' && always() }}
++        uses: actions/upload-artifact@v4
++        with:
++          name: caihong-22g100-baseline
++          if-no-files-found: warn
++          path: |
++            build/release-22G100/**
++            build/metal-arm64e-ios18.6/out/NativeAdrenoMetal.bundle/**
++            build/hal-22G100/ShengAudio.driver/**
++            build/unixnu-out/caihong/ipados-18.6.2-22G100/opd2404_ipados18/tree/build/sheng-source-storage/root-policies.bin
++            build/unixnu-out/caihong/ipados-18.6.2-22G100/opd2404_ipados18/tree/build/native-legacy-display/sensor-registry.bin
++            build/tools/**
++
++      - name: Upload build logs
++        if: ${{ always() }}
++        uses: actions/upload-artifact@v4
++        with:
++          name: build-logs
++          if-no-files-found: warn
++          path: |
++            build/unixnu-out/caihong/**/logs/**
++            build/release-22G100/*.json
+diff --git a/board/device/board.toml b/board/device/board.toml
+index 0c016c5..f3a8a14 100644
+--- a/board/device/board.toml
++++ b/board/device/board.toml
+@@ -117,6 +117,12 @@ CI_ENABLE_METAL_GPU = "0"
+ ["bootimg"."image"]
+ ramdisk_compression = "uefi-chunks"
+ ramdisk_max_bytes = 199229440
++# OPD2404's ColorOS 15 ABL silently ignores Android boot v0/v2 images (it stays in
++# fastboot or crashes to the 900E diag port); only the GKI v4 layout the stock
++# Android 16 boot partition uses is accepted.
++header_version = 4
++os_version = "16.0.0"
++os_patch_level = "2026-07"
+ 
+ 
+ ["device_tree"]
+diff --git a/board/device/patches/xnu-11417/opd2404-edge-pset-guard.patch b/board/device/patches/xnu-11417/opd2404-edge-pset-guard.patch
+new file mode 100644
+index 0000000..c41d237
+--- /dev/null
++++ b/board/device/patches/xnu-11417/opd2404-edge-pset-guard.patch
+@@ -0,0 +1,17 @@
++diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
++--- a/osfmk/kern/sched_clutch.c
+++++ b/osfmk/kern/sched_clutch.c
++@@ -1467,7 +1467,12 @@
++ static uint32_t
++ sched_edge_clutch_bucket_group_preferred_cluster(sched_clutch_bucket_group_t clutch_bucket_group)
++ {
++-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
+++	uint32_t cluster_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
+++	/* The preferred cluster's pset exists only after its first core registers; stay on the boot cluster until then. */
+++	if (os_atomic_load(&pset_array[cluster_id], acquire) == PROCESSOR_SET_NULL) {
+++		return pset0.pset_cluster_id;
+++	}
+++	return cluster_id;
++ }
++ 
++ static uint32_t
+diff --git a/board/device/patches/xnu-11417/series b/board/device/patches/xnu-11417/series
+index 191a638..3afe6e8 100644
+--- a/board/device/patches/xnu-11417/series
++++ b/board/device/patches/xnu-11417/series
+@@ -92,6 +92,7 @@ arm64-memorystatus-idle-warn.patch
+ zzzz-sheng-ipados18-bringup.patch
+ sheng-platform-sleep.patch
+ zzyf-sheng-amp.patch
++opd2404-edge-pset-guard.patch
+ opd2404-user-va-11417.patch
+ fix-t0sz-user-placement.patch
+ fix-ip-kotype.patch
+diff --git a/board/device/scripts/pack-opd2404-22G100.py b/board/device/scripts/pack-opd2404-22G100.py
+index 18bc5e2..3ae05bb 100644
+--- a/board/device/scripts/pack-opd2404-22G100.py
++++ b/board/device/scripts/pack-opd2404-22G100.py
+@@ -126,7 +126,12 @@ def main():
+     shutil.rmtree(work, ignore_errors=True)
+     work.mkdir(parents=True)
+     hw_dtb = work / 'hardware.dtb'
+-    subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-o', str(hw_dtb), str(DTS_HW)], check=True)
++    prebuilt_hw = OUT / 'prebuilt-hardware.dtb'
++    if prebuilt_hw.is_file() and not shutil.which('dtc'):
++        print('LOCAL: using prebuilt hardware.dtb (dtc unavailable)')
++        shutil.copyfile(prebuilt_hw, hw_dtb)
++    else:
++        subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-o', str(hw_dtb), str(DTS_HW)], check=True)
+ 
+     # Build Apple SysCfg v2 blob so MobileGestalt / lockdownd / diagnostics populate full device details
+     # without the 5-second AppleDiagnosticDataAccessReadOnly stall.
+@@ -274,6 +279,10 @@ def main():
+             'image': {
+                 'ramdisk_compression': 'uefi-chunks',
+                 'ramdisk_max_bytes': 199229440,
++                # OPD2404 ColorOS 15 ABL only accepts Android boot v4.
++                'header_version': 4,
++                'os_version': '16.0.0',
++                'os_patch_level': '2026-07',
+             },
+             'max_image_bytes': 199229440,
+         },
+@@ -504,25 +513,33 @@ def main():
+     staged_bytes = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
+     size_mib = max(176, ((staged_bytes + 16 * 1024 * 1024) // (1024 * 1024) + 7) & ~7)
+     fat_path = OUT / 'payload.img'
+-    payload.write_volume(stage, fat_path, 'CAIHONGESP', size_mib)
++    if shutil.which('mformat') and shutil.which('mcopy'):
++        payload.write_volume(stage, fat_path, 'CAIHONGESP', size_mib)
++    else:
++        print('LOCAL: mtools unavailable, using pure-Python FAT32 builder')
++        sys.path.insert(0, str(WORKSPACE / 'localfinish'))
++        import fatbuild
++        fatbuild.build_fat(stage, fat_path, 'CAIHONGESP', size_mib)
+     print(f'Built FAT ESP {fat_path}: {fat_path.stat().st_size:,} bytes ({size_mib} MiB, staged {staged_bytes:,} B)')
+ 
+-    # Verify every file inside the FAT volume via mtype readback
+-    def mget(rel):
+-        return subprocess.check_output(['mtype', '-i', str(fat_path), '::/EFI/UniXNU/' + rel])
+-
+-    cfg_read = tomllib.loads(mget('unixnu.toml').decode())
+-    assert cfg_read['boot']['default'] == 'xnu' and cfg_read['entry'][0]['args'] == cmdline
+-    for fn, src_p in (
+-        ('Payloads/kernel.macho', staged_kernel),
+-        ('Payloads/kernel.macho.adt', payloads / 'kernel.macho.adt'),
+-        ('Payloads/kernel.macho.trustcache', trust),
+-        ('Payloads/kernel.macho.gpuaddon', addon),
+-        ('Payloads/kernel.macho.vroot', ROOT_POLICIES),
+-        ('Payloads/scratch-data.img', DATA_SEED),
+-    ):
+-        assert shab(mget(fn)) == sha(src_p), f'FAT readback mismatch: {fn}'
+-    print('PASS: FAT ESP readback verified for all 7 files')
++    if shutil.which('mtype'):
++        # Verify every file inside the FAT volume via mtype readback
++        def mget(rel):
++            return subprocess.check_output(['mtype', '-i', str(fat_path), '::/EFI/UniXNU/' + rel])
++        cfg_read = tomllib.loads(mget('unixnu.toml').decode())
++        assert cfg_read['boot']['default'] == 'xnu' and cfg_read['entry'][0]['args'] == cmdline
++        for fn, src_p in (
++            ('Payloads/kernel.macho', staged_kernel),
++            ('Payloads/kernel.macho.adt', payloads / 'kernel.macho.adt'),
++            ('Payloads/kernel.macho.trustcache', trust),
++            ('Payloads/kernel.macho.gpuaddon', addon),
++            ('Payloads/kernel.macho.vroot', ROOT_POLICIES),
++            ('Payloads/scratch-data.img', DATA_SEED),
++        ):
++            assert shab(mget(fn)) == sha(src_p), f'FAT readback mismatch: {fn}'
++        print('PASS: FAT ESP readback verified for all 7 files')
++    else:
++        print('LOCAL: mtype unavailable; skipping mtools FAT readback')
+ 
+     # Pack Android boot.img using unixnu.bootimg (compiles BootShim + gzips UEFI + appends DTB + TianoCompress uefi-chunks FAT + verifies round-trip!)
+     ctx = SimpleNamespace(board=board_cfg, work=work, tree=TREE)
+@@ -532,8 +549,14 @@ def main():
+ 
+     # Extra verification: unpack ramdisk from boot.img, TianoDecompress, and verify SHA-256 == payload.img!
+     raw_boot = boot_out.read_bytes()
+-    k_sz, _, r_sz, _, _, _, _, page = struct.unpack_from('<8I', raw_boot, 8)
+-    r_off = page * (1 + -(-k_sz // page))
++    page = 4096
++    hv = struct.unpack_from('<I', raw_boot, 40)[0]
++    if hv >= 3:
++        k_sz, r_sz, _, hdr_sz = struct.unpack_from('<4I', raw_boot, 8)
++        r_off = page * max(1, -(-hdr_sz // page)) + page * (-(-k_sz // page))
++    else:
++        k_sz, _, r_sz, _, _, _, _, page = struct.unpack_from('<8I', raw_boot, 8)
++        r_off = page * (1 + -(-k_sz // page))
+     packed_rd = work / 'verify-rd.packed'
+     decoded_rd = work / 'verify-rd.fat'
+     packed_rd.write_bytes(raw_boot[r_off:r_off + r_sz])
+diff --git a/board/device/scripts/patch-xnu-entry-probe.py b/board/device/scripts/patch-xnu-entry-probe.py
+index ca4dc4e..5f3a694 100644
+--- a/board/device/scripts/patch-xnu-entry-probe.py
++++ b/board/device/scripts/patch-xnu-entry-probe.py
+@@ -44,7 +44,9 @@ MMU_ENABLE_VA = 0xFFFFFFF00B9D2330   # msr SCTLR_EL1, x0
+ AFTER_MMU_VA = 0xFFFFFFF00B9D2350    # mov x0, #0x300000
+ PANIC_VA = 0xFFFFFFF00BF69B04      # _panic
+ VINFO_VA = 0xFFFFFFF00C0A2970      # _vinfo
+-PANIC_CAVE_END = 0xFFFFFFF00B9D0FF0
++# Device-repo copy shadows upstream/scripts during tree assembly; keep the
++# verified +0x10 zero-fill slack for LLVM 20 codegen of xnu-panic-screen.c.
++PANIC_CAVE_END = 0xFFFFFFF00B9D1000
+ CAVE_SIZE = 0x60
+ CAVES = {1: 0xFFFFFFF00B9D0500, 2: 0xFFFFFFF00B9D0560, 3: 0xFFFFFFF00B9D05C0, 4: 0xFFFFFFF00B9D0620}
+ TIMEBASE = 19200000
+diff --git a/board/device/unixnu.lock b/board/device/unixnu.lock
+index ddf66d4..78ff09a 100644
+--- a/board/device/unixnu.lock
++++ b/board/device/unixnu.lock
+@@ -1,13 +1,13 @@
+ # Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
+ 
+ [source."AvailabilityVersions"]
+-commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
++commit = "2f2dc3dd7fadd28f600d7ef517737ea99be4b94f"
+ 
+ [source."IOHIDFamily"]
+-commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
++commit = "b454d0f15744b4aa28f5f4edbd51b18bb2e4aa21"
+ 
+ [source."IOStorageFamily"]
+-commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
++commit = "1b96f8f04b9dff4dc0277ac43625bf694e62c5aa"
+ 
+ [source."ShengHidInput"]
+ commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+@@ -25,16 +25,16 @@ commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
+ commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+ 
+ [source."libdispatch"]
+-commit = "701f4d1a24ae9c6863901bbbb22624b7d1b87321"
++commit = "934ff27e48ab7a6ee799442c5f19ebbb990567e8"
+ 
+ [source."libplatform"]
+-commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
++commit = "8b02fc711d41a40477bfe857dd39755f250d1d7e"
+ 
+ [source."libpthread"]
+-commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
++commit = "1ebf56b3a702df53213c2996e5e128a535d2577e"
+ 
+ [source."sm8550"]
+ commit = "a9f45dc60c035084b95463781538380f4c3606c9"
+ 
+ [source."xnu"]
+-commit = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
++commit = "43a90889846e00bfb5cf1d255cdc0a701a1e05a4"
+diff --git a/metal/NativeMetal-fuxi/tools/rust_arm64e_pac.cpp b/metal/NativeMetal-fuxi/tools/rust_arm64e_pac.cpp
+index f2825a6..28c2885 100644
+--- a/metal/NativeMetal-fuxi/tools/rust_arm64e_pac.cpp
++++ b/metal/NativeMetal-fuxi/tools/rust_arm64e_pac.cpp
+@@ -15,6 +15,7 @@
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/SourceMgr.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "llvm/Config/llvm-config.h"
+ 
+ using namespace llvm;
+ 
+@@ -46,7 +47,11 @@ public:
+       if (isCodeAddress(old)) {
+          if (auto *function = dyn_cast<Function>(old); function && function->isIntrinsic())
+             report_fatal_error("unexpected escaped intrinsic");
++#if LLVM_VERSION_MAJOR >= 23
+          value = ConstantPtrAuth::get(old, key, discriminator, nullPointer, nullPointer);
++#else
++         value = ConstantPtrAuth::get(old, key, discriminator, nullPointer);
++#endif
+          ++addressCount;
+       } else if (isa<ConstantExpr, ConstantStruct, ConstantArray, ConstantVector>(old)) {
+          SmallVector<Constant *> fields;
+@@ -123,7 +128,11 @@ int main(int argc, char **argv) {
+       error.print(argv[0], errs());
+       return 1;
+    }
++#if LLVM_VERSION_MAJOR >= 21
+    const std::string tripleStr = module->getTargetTriple().str();
++#else
++   const std::string tripleStr = module->getTargetTriple();
++#endif
+    if (!StringRef(tripleStr).starts_with("arm64e-apple-macos") &&
+        !StringRef(tripleStr).starts_with("arm64e-apple-ios")) {
+       errs() << "Unexpected Rust target " << tripleStr << "\n";
+diff --git a/metal/build_metal_portable.py b/metal/build_metal_portable.py
+index c0078f5..4f45720 100755
+--- a/metal/build_metal_portable.py
++++ b/metal/build_metal_portable.py
+@@ -198,7 +198,7 @@ def main():
+         manifest = DRV / "rust/native-metal-v2-ffi/Cargo.toml"
+         rust_env = dict(
+             env,
+-            CARGO_NET_OFFLINE="true",
++            CARGO_NET_OFFLINE=os.environ.get("CARGO_NET_OFFLINE", "true"),
+             IPHONEOS_DEPLOYMENT_TARGET=args.ios_version,
+             RUSTC_BOOTSTRAP="1",
+             **{
+diff --git a/scripts/build-opd2404-22G100.py b/scripts/build-opd2404-22G100.py
+index b705be5..9b187fe 100755
+--- a/scripts/build-opd2404-22G100.py
++++ b/scripts/build-opd2404-22G100.py
+@@ -282,13 +282,41 @@ def stage_baseline(args: argparse.Namespace) -> None:
+     rel_dir.mkdir(parents=True, exist_ok=True)
+ 
+     # 2. Copy kernel, userdata headers, runtime outputs into build/release-22G100/
++    # The current unixnu userdata step emits userdata-root.img/.json (not root.header/system.json),
++    # and the runtime builder emits owner-trust.bundle (not trustcache.bundle); derive/alias them.
++    udir = u_base / "userdata"
++    root_header = udir / "root.header"
++    if not root_header.is_file() and (udir / "userdata-root.img").is_file():
++        with (udir / "userdata-root.img").open("rb") as fh:
++            hdr = fh.read(4096)
++        if hdr[:8] != b"SHNGROOT":
++            raise SystemExit(f"userdata-root.img has no SHNGROOT manifest: {udir}")
++        root_header.write_bytes(hdr)
++    system_json = udir / "system.json"
++    if not system_json.is_file() and (udir / "userdata-root.json").is_file():
++        system_json.write_bytes((udir / "userdata-root.json").read_bytes())
++
++    rdir = u_base / "runtime"
++    generated = {}
++    if (rdir / "generated.json").is_file():
++        generated = json.loads((rdir / "generated.json").read_text())
++    trust_bundle = rdir / "trustcache.bundle"
++    if not trust_bundle.is_file():
++        for cand in (rdir / "owner-trust.bundle", Path(generated.get("trust_cache", "")) if generated.get("trust_cache") else None):
++            if cand and Path(cand).is_file():
++                trust_bundle = Path(cand)
++                break
++    gpu_addon = rdir / "gpuaddon.bin"
++    if not gpu_addon.is_file() and generated.get("gpu_addon") and Path(generated["gpu_addon"]).is_file():
++        gpu_addon = Path(generated["gpu_addon"])
++
+     copies = [
+         (u_base / "kernel/kernel.macho", rel_dir / "kernel.macho"),
+         (u_base / "kernel/kernel.json", rel_dir / "kernel.json"),
+-        (u_base / "userdata/root.header", rel_dir / "root.header"),
+-        (u_base / "userdata/system.json", rel_dir / "system-22G100.json"),
+-        (u_base / "runtime/data.dbr", rel_dir / "data-22G100.dbr"),
+-        (u_base / "runtime/trustcache.bundle", rel_dir / "trustcache.bundle"),
++        (root_header, rel_dir / "root.header"),
++        (system_json, rel_dir / "system-22G100.json"),
++        (rdir / "data.dbr", rel_dir / "data-22G100.dbr"),
++        (trust_bundle, rel_dir / "trustcache.bundle"),
+     ]
+     for src, dst in copies:
+         if not src.is_file():
+@@ -303,7 +331,7 @@ def stage_baseline(args: argparse.Namespace) -> None:
+     vpu_mbn = find_fw("firmware/pad-info/vpu33_4v.mbn", "board/pad-info/vpu33_4v.mbn")
+     with tempfile.TemporaryDirectory(prefix="fw-stage-") as td:
+         tp = Path(td)
+-        base_addon = u_base / "runtime/gpuaddon.bin"
++        base_addon = gpu_addon
+         if not base_addon.is_file():
+             import struct
+             base_addon = tp / "empty-addon.bin"
+diff --git a/upstream/UniXNU/scripts/patch-xnu-entry-probe.py b/upstream/UniXNU/scripts/patch-xnu-entry-probe.py
+index ca4dc4e..76af578 100644
+--- a/upstream/UniXNU/scripts/patch-xnu-entry-probe.py
++++ b/upstream/UniXNU/scripts/patch-xnu-entry-probe.py
+@@ -44,7 +44,10 @@ MMU_ENABLE_VA = 0xFFFFFFF00B9D2330   # msr SCTLR_EL1, x0
+ AFTER_MMU_VA = 0xFFFFFFF00B9D2350    # mov x0, #0x300000
+ PANIC_VA = 0xFFFFFFF00BF69B04      # _panic
+ VINFO_VA = 0xFFFFFFF00C0A2970      # _vinfo
+-PANIC_CAVE_END = 0xFFFFFFF00B9D0FF0
++# End of the zero padding after the probe caves; +0x10 still lies in verified zero fill
++# (first code byte after the padding is at ...9013 in the 22G100 kernel), leaving room
++# for LLVM 20 codegen of xnu-panic-screen.c (0xa37 bytes vs 0xa30 under LLVM 23).
++PANIC_CAVE_END = 0xFFFFFFF00B9D1000
+ CAVE_SIZE = 0x60
+ CAVES = {1: 0xFFFFFFF00B9D0500, 2: 0xFFFFFFF00B9D0560, 3: 0xFFFFFFF00B9D05C0, 4: 0xFFFFFFF00B9D0620}
+ TIMEBASE = 19200000
